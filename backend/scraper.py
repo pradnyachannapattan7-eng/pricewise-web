@@ -5,6 +5,7 @@ import math
 import os
 import re
 import statistics
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlparse
@@ -88,6 +89,99 @@ def _format_price(price: float) -> str:
     if price.is_integer():
         return "₹{:,.0f}".format(price)
     return "₹{:,.2f}".format(price)
+
+
+def project_price_forecast(
+    current_price: float, category: str, today: Optional[date] = None
+) -> Dict[str, Any]:
+    if isinstance(current_price, bool):
+        raise ValueError("Current price must be a positive finite amount.")
+    price = float(current_price)
+    if not math.isfinite(price) or price <= 0:
+        raise ValueError("Current price must be a positive finite amount.")
+
+    forecast_start = today or date.today()
+    category_key = category.strip().casefold()
+    try:
+        category_key = normalize_category_key(category_key)
+    except ValueError:
+        if category_key != "all":
+            raise
+
+    category_discount = {
+        "mobiles": 0.012,
+        "laptops": 0.014,
+        "appliances": 0.013,
+        "fashion": 0.018,
+        "fashion-accessories": 0.016,
+        "footwear": 0.018,
+        "beauty": 0.012,
+        "makeup": 0.014,
+        "home-kitchen": 0.015,
+        "groceries": 0.006,
+        "watches-audio": 0.015,
+        "sports": 0.014,
+    }.get(category_key, 0.012)
+    dates: List[str] = []
+    predicted_prices: List[float] = []
+    confidence_low: List[float] = []
+    confidence_high: List[float] = []
+
+    for day_offset in range(1, 31):
+        forecast_date = forecast_start + timedelta(days=day_offset)
+        adjustment = -category_discount * day_offset / 30
+
+        # Weekly sale activity tends to cluster midweek and on Sundays.
+        if forecast_date.weekday() == 2:
+            adjustment -= 0.012
+        elif forecast_date.weekday() == 6:
+            adjustment -= 0.022
+        elif forecast_date.weekday() == 5:
+            adjustment += 0.008
+
+        # Account for common campaign timing and seasonal sale periods.
+        if forecast_date.day >= 28:
+            adjustment -= 0.025
+        elif 14 <= forecast_date.day <= 16:
+            adjustment -= 0.012
+        if (
+            (forecast_date.month == 1 and 20 <= forecast_date.day <= 26)
+            or (forecast_date.month == 8 and 10 <= forecast_date.day <= 16)
+            or (forecast_date.month in (10, 11) and forecast_date.day <= 15)
+            or (forecast_date.month == 12 and forecast_date.day >= 20)
+        ):
+            adjustment -= 0.03
+
+        projected = max(1.0, price * (1 + adjustment))
+        uncertainty = 0.025 + 0.0015 * math.sqrt(day_offset)
+        dates.append(forecast_date.strftime("%b %d").replace(" 0", " "))
+        predicted_prices.append(round(projected, 2))
+        confidence_low.append(round(max(1.0, projected * (1 - uncertainty)), 2))
+        confidence_high.append(round(projected * (1 + uncertainty), 2))
+
+    lowest_index = min(range(len(predicted_prices)), key=predicted_prices.__getitem__)
+    lowest_price = predicted_prices[lowest_index]
+    savings = max(0, price - lowest_price)
+    if price <= lowest_price * 1.05:
+        recommendation = "BUY NOW"
+        reason = "Today's lowest price is already within 5% of the projected 30-day low."
+    else:
+        saved_amount = int(round(savings / 10) * 10)
+        recommendation = "WAIT (Save ₹{:,.0f})".format(saved_amount)
+        reason = (
+            "The forecast projects a lower price on {}, about ₹{:,.0f} below today's lowest price."
+        ).format(dates[lowest_index], savings)
+
+    return {
+        "dates": dates,
+        "predicted_prices": predicted_prices,
+        "confidence_low": confidence_low,
+        "confidence_high": confidence_high,
+        "predicted_lowest_price": lowest_price,
+        "predicted_lowest_date": dates[lowest_index],
+        "recommendation": recommendation,
+        "reason": reason,
+    }
 
 
 _CATEGORY_SEARCH_QUERIES = {
@@ -887,9 +981,12 @@ async def fetch_live_prices_with_source(
     limit: Optional[int] = None,
     page: int = 1,
     query_expansion: bool = False,
+    retailer_fallback: bool = True,
 ) -> Tuple[List[Dict[str, Any]], str]:
     query = await resolve_product_query(query)
     if not SERPAPI_KEYS:
+        if not retailer_fallback:
+            return [], "serpapi"
         logger.debug("SerpApi is not configured for category %r.", category)
         results = await _scrape_live_prices(query, filter_relevance, page)
         return results[:limit] if limit is not None else results, "scraping"
@@ -900,22 +997,28 @@ async def fetch_live_prices_with_source(
             (query, query, 0, 40),
             ("{} all brands variants".format(query), query, 0, 40),
         ]
-    serpapi_responses, retailer_results = await asyncio.gather(
-        asyncio.gather(
-            *(
-                _fetch_serpapi_prices(
-                    search_query,
-                    filter_relevance,
-                    page,
-                    start=start,
-                    filter_query=filter_query,
-                    num=num,
-                )
-                for search_query, filter_query, start, num in api_queries
+    serpapi_requests = asyncio.gather(
+        *(
+            _fetch_serpapi_prices(
+                search_query,
+                filter_relevance,
+                page,
+                start=start,
+                filter_query=filter_query,
+                num=num,
             )
-        ),
-        _scrape_live_prices(query, filter_relevance, page),
+            for search_query, filter_query, start, num in api_queries
+        )
     )
+    if retailer_fallback:
+        serpapi_responses, retailer_results = await asyncio.gather(
+            serpapi_requests,
+            _scrape_live_prices(query, filter_relevance, page),
+        )
+    else:
+        serpapi_responses = await serpapi_requests
+        retailer_results = []
+
     serpapi_results = [
         item
         for results, _ in serpapi_responses
@@ -935,6 +1038,17 @@ async def fetch_live_prices_with_source(
     if limit is not None:
         combined_results = combined_results[:limit]
     return combined_results, "serpapi" if serpapi_succeeded else "scraping"
+
+
+async def fetch_multi_store_prices(
+    query: str,
+    filter_relevance: bool = True,
+    page: int = 1,
+    limit: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    query = await resolve_product_query(query)
+    results = await _scrape_live_prices(query, filter_relevance, page)
+    return results[:limit] if limit is not None else results
 
 
 async def fetch_live_prices(

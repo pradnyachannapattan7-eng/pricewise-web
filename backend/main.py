@@ -48,8 +48,10 @@ if __package__:
     from .scraper import (
         fetch_category_products,
         fetch_live_prices_with_source,
+        fetch_multi_store_prices,
         get_category_search_query,
         normalize_category_key,
+        project_price_forecast,
         resolve_product_query,
         resolve_product_image,
     )
@@ -85,8 +87,10 @@ else:
     from scraper import (
         fetch_category_products,
         fetch_live_prices_with_source,
+        fetch_multi_store_prices,
         get_category_search_query,
         normalize_category_key,
+        project_price_forecast,
         resolve_product_query,
         resolve_product_image,
     )
@@ -132,7 +136,20 @@ _IMAGE_PROXY_HOSTS = (
     "ajio.com",
     "jiomart.com",
     "meesho.com",
+    "sdlcdn.com",
 )
+_IMAGE_PROXY_REFERERS = {
+    "amazon.com": "https://www.amazon.in/",
+    "amazon.in": "https://www.amazon.in/",
+    "media-amazon.com": "https://www.amazon.in/",
+    "ssl-images-amazon.com": "https://www.amazon.in/",
+    "flixcart.com": "https://www.flipkart.com/",
+    "flipkart.com": "https://www.flipkart.com/",
+    "meesho.com": "https://www.meesho.com/",
+    "myntra.com": "https://www.myntra.com/",
+    "myntassets.com": "https://www.myntra.com/",
+    "sdlcdn.com": "https://www.snapdeal.com/",
+}
 _MAX_PROXY_IMAGE_BYTES = 8 * 1024 * 1024
 _PROXY_IMAGE_TYPES = {
     "image/avif",
@@ -435,7 +452,10 @@ async def get_current_user(request: Request) -> Dict[str, Any]:
 
 
 def _validate_image_proxy_url(value: str) -> str:
-    parsed = urlparse(value.strip())
+    try:
+        parsed = urlparse(value.strip())
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail="Invalid image URL.") from error
     hostname = (parsed.hostname or "").rstrip(".").casefold()
     try:
         port = parsed.port
@@ -466,6 +486,13 @@ def _validate_image_proxy_url(value: str) -> str:
     return parsed.geturl()
 
 
+def _image_proxy_referer(hostname: str) -> str:
+    for domain, referer in _IMAGE_PROXY_REFERERS.items():
+        if hostname == domain or hostname.endswith("." + domain):
+            return referer
+    return "https://www.google.com/"
+
+
 async def _validate_image_proxy_redirect(response: httpx.Response) -> None:
     if response.is_redirect:
         location = response.headers.get("location")
@@ -489,6 +516,8 @@ async def proxy_product_image(
                     "Chrome/131.0.0.0 Safari/537.36"
                 ),
                 "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                "Accept-Language": "en-IN,en;q=0.9",
+                "Referer": _image_proxy_referer(urlparse(target).hostname or ""),
             },
             event_hooks={"response": [_validate_image_proxy_redirect]},
         ) as client:
@@ -535,7 +564,7 @@ async def proxy_product_image(
                         "X-Content-Type-Options": "nosniff",
                     },
                 )
-    except httpx.HTTPError as error:
+    except (httpx.HTTPError, httpx.InvalidURL) as error:
         logger.warning("Image proxy request failed: %s", error)
         raise HTTPException(
             status_code=502, detail="Could not retrieve the product image."
@@ -568,7 +597,9 @@ async def search_products(
     started_at = time.perf_counter()
     if not refresh:
         cached_entry = _cache.get(cache_key)
-        if cached_entry and not cached_entry[1].get("results"):
+        if cached_entry and not _has_sufficient_search_results(
+            cached_entry[1].get("results")
+        ):
             _cache.pop(cache_key, None)
             cached_entry = None
         if (
@@ -600,6 +631,7 @@ async def search_products(
         sqlite_cache = get_search_results_cache(query, normalized_category)
         if (
             sqlite_cache is not None
+            and _has_sufficient_search_results(sqlite_cache["results"])
             and time.time() - sqlite_cache["fetched_at"] < CACHE_TTL_SECONDS
             and not _is_legacy_sample_results(sqlite_cache["results"])
         ):
@@ -629,6 +661,7 @@ async def search_products(
         normalized_category,
         limit=50,
         query_expansion=True,
+        retailer_fallback=False,
     )
     results = results[:50]
     catalog_category = normalized_category
@@ -636,13 +669,23 @@ async def search_products(
         catalog_category = normalize_category_key(normalized_category)
     except ValueError:
         pass
-    if len(results) < 15:
+    if not _has_sufficient_search_results(results):
         catalog_results = search_discovered_products(
             query, catalog_category, limit=50
         )
         if catalog_results:
             results = _merge_catalog_search_results(results, catalog_results)
             result_source = "catalog"
+    if not _has_sufficient_search_results(results):
+        multi_store_results = await fetch_multi_store_prices(
+            query, filter_relevance=True, limit=50
+        )
+        merged_results = _merge_catalog_search_results(results, multi_store_results)
+        if len(merged_results) > len(results):
+            results = merged_results
+            result_source = "scraping"
+    if not results:
+        result_source = "scraping"
 
     fallback = result_source in ("scraping", "catalog")
     upsert_discovered_products(query, catalog_category, results)
@@ -711,6 +754,25 @@ def _search_result_counts(results: Any) -> Dict[str, int]:
         str(item.get("store") or "Unknown store").strip() for item in offers
     }
     return {"total_results": len(offers), "store_count": len(stores)}
+
+
+def _has_sufficient_search_results(results: Any) -> bool:
+    if not isinstance(results, list):
+        return False
+    valid_results = []
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        try:
+            price = float(item.get("price"))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(price) and price > 0:
+            valid_results.append(item)
+    return (
+        len(valid_results) >= 40
+        and len({str(item.get("store") or "").strip() for item in valid_results}) >= 2
+    )
 
 
 def _record_search(
@@ -892,6 +954,29 @@ async def get_price_trends(
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error))
     return {"query": query, "days": days, "results": list_price_history(query, days)}
+
+
+@app.get("/api/price-forecast")
+async def get_price_forecast(
+    q: str = Query(..., min_length=1),
+    current_price: float = Query(..., gt=0),
+    category: str = Query("all"),
+) -> Dict[str, Any]:
+    query = " ".join(q.split())
+    if not query:
+        raise HTTPException(status_code=400, detail="Search query cannot be empty.")
+    if not math.isfinite(current_price):
+        raise HTTPException(status_code=400, detail="Current price must be finite.")
+    try:
+        forecast = project_price_forecast(current_price, category)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+    return {
+        "query": query,
+        "category": category,
+        "current_price": round(current_price, 2),
+        **forecast,
+    }
 
 
 @app.post("/api/tracked")

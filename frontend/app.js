@@ -1,5 +1,6 @@
 const API_TIMEOUT_MS = 4000;
 const SESSION_CACHE_TTL_MS = 15 * 60 * 1000;
+const RECENT_SEARCH_STORAGE_KEY = "pricewise.recentSearches:anonymous";
 const PRODUCT_IMAGE_ICON = '<svg viewBox="0 0 24 24" class="h-10 w-10" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4 8 8-4 8 4v9l-8 4-8-4V8Z"/><path d="m4 8 8 4 8-4m-8 4v9"/></svg>';
 
 function productImageFallback(className = "grid h-full w-full place-items-center text-slate-300") {
@@ -144,9 +145,7 @@ let categoryRequestId = 0;
 let currentBrowseCategory = "";
 let currentCategoryPage = 1;
 let autocompleteActiveIndex = -1;
-let currentUser = null;
-let priceHistoryChart = null;
-let authMode = "login";
+let priceForecastChart = null;
 
 document.querySelectorAll(".home-category").forEach((button) => {
   button.setAttribute("aria-pressed", "false");
@@ -282,22 +281,8 @@ document.querySelectorAll("[data-home-link]").forEach((link) => {
 document.getElementById("open-drawer").addEventListener("click", openDrawer);
 document.getElementById("close-drawer").addEventListener("click", closeDrawer);
 drawerBackdrop.addEventListener("click", closeDrawer);
-document.getElementById("auth-open").addEventListener("click", () => openAuthModal("login"));
-document.getElementById("drawer-auth-open").addEventListener("click", () => {
-  closeDrawer();
-  openAuthModal("login");
-});
-document.getElementById("auth-signout").addEventListener("click", signOut);
-document.getElementById("drawer-auth-signout").addEventListener("click", signOut);
-document.getElementById("auth-close").addEventListener("click", closeAuthModal);
-document.getElementById("auth-modal").addEventListener("click", (event) => {
-  if (event.target.id === "auth-modal") closeAuthModal();
-});
-document.getElementById("auth-mode-login").addEventListener("click", () => setAuthMode("login"));
-document.getElementById("auth-mode-signup").addEventListener("click", () => setAuthMode("signup"));
-document.getElementById("auth-form").addEventListener("submit", submitAuthForm);
 document.getElementById("trends-product-select").addEventListener("change", (event) => {
-  if (event.target.value) void loadPriceTrends(event.target.value);
+  if (event.target.value) void loadPriceForecast(event.target.value);
 });
 
 navigationDrawer.addEventListener("click", async (event) => {
@@ -320,7 +305,7 @@ navigationDrawer.addEventListener("click", async (event) => {
     showPageView("trends");
     const defaultProduct = currentQuery || recentSearches[0]?.query || "iPhone 15";
     populateTrendsProductOptions(defaultProduct);
-    await loadPriceTrends(defaultProduct);
+    await loadPriceForecast(defaultProduct);
   } else if (destination === "tracked") {
     closeDrawer();
     showPageView("tracked");
@@ -605,7 +590,6 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     closeDrawer();
     storesPopover.classList.add("hidden");
-    closeAuthModal();
   }
 });
 
@@ -771,7 +755,7 @@ async function searchProducts(rawQuery, options = {}) {
     void refreshTrackedDeals();
     void loadRecentSearches();
     if (options.scrollToResults) window.scrollTo({ top: 0, behavior: "smooth" });
-    if (!trendsSection.classList.contains("hidden")) loadPriceTrends(currentQuery);
+    if (!trendsSection.classList.contains("hidden")) loadPriceForecast(currentQuery);
   } catch (error) {
     statusArea.innerHTML = `
       <div class="rounded-3xl border border-rose-200 bg-white px-6 py-10">
@@ -1316,134 +1300,12 @@ function renderRecentSearches() {
 
 function readLocalRecentSearches() {
   try {
-    const key = recentStorageKey();
-    const legacy = currentUser ? "[]" : localStorage.getItem("pricewise.recentSearches") || "[]";
-    const saved = JSON.parse(localStorage.getItem(key) || legacy);
+    const legacy = localStorage.getItem("pricewise.recentSearches") || "[]";
+    const saved = JSON.parse(localStorage.getItem(RECENT_SEARCH_STORAGE_KEY) || legacy);
     return Array.isArray(saved) ? saved : [];
   } catch (error) {
     console.warn("Could not read browser recent-search history.", error);
     return [];
-  }
-}
-
-function clearAccountSensitiveCaches() {
-  try {
-    for (const key of Object.keys(sessionStorage)) {
-      if (key.startsWith("pricewise.api:") || key.startsWith("pricewise.search:")) {
-        sessionStorage.removeItem(key);
-      }
-    }
-  } catch (error) {
-    console.warn("Could not clear account-specific browser caches.", error);
-  }
-}
-
-function renderAuthControls() {
-  const signedIn = Boolean(currentUser);
-  document.getElementById("auth-open").classList.toggle("hidden", signedIn);
-  document.getElementById("auth-user-menu").classList.toggle("hidden", !signedIn);
-  document.getElementById("auth-user-name").textContent = signedIn ? currentUser.name : "";
-  document.getElementById("drawer-auth-open").classList.toggle("hidden", signedIn);
-  document.getElementById("drawer-auth-signout").classList.toggle("hidden", !signedIn);
-}
-
-async function setCurrentUser(user) {
-  const oldId = currentUser ? currentUser.id : null;
-  const newId = user ? user.id : null;
-  currentUser = user || null;
-  renderAuthControls();
-  if (oldId !== newId) clearAccountSensitiveCaches();
-  await Promise.all([refreshTrackedDeals(), loadRecentSearches()]);
-}
-
-async function loadCurrentUser() {
-  try {
-    const { response, data } = await fetchApiJson("/api/auth/me");
-    if (!response.ok) throw new Error(data.detail || `Could not check the signed-in user (${response.status})`);
-    currentUser = data.user || null;
-    clearAccountSensitiveCaches();
-    renderAuthControls();
-  } catch (error) {
-    console.warn("Could not restore the Pricewise account session.", error);
-    currentUser = null;
-    clearAccountSensitiveCaches();
-    renderAuthControls();
-  }
-  await Promise.all([refreshTrackedDeals(), loadRecentSearches()]);
-}
-
-function openAuthModal(mode) {
-  setAuthMode(mode);
-  document.getElementById("auth-feedback").textContent = "";
-  const modal = document.getElementById("auth-modal");
-  modal.classList.remove("hidden");
-  document.getElementById("auth-email").focus();
-  document.body.classList.add("overflow-hidden");
-}
-
-function closeAuthModal() {
-  document.getElementById("auth-modal").classList.add("hidden");
-  if (navigationDrawer.classList.contains("-translate-x-full")) {
-    document.body.classList.remove("overflow-hidden");
-  }
-}
-
-function setAuthMode(mode) {
-  authMode = mode === "signup" ? "signup" : "login";
-  const signup = authMode === "signup";
-  document.getElementById("auth-modal-title").textContent = signup ? "Create your account" : "Sign In";
-  document.getElementById("auth-name-field").classList.toggle("hidden", !signup);
-  document.getElementById("auth-name").required = signup;
-  document.getElementById("auth-password").minLength = signup ? 8 : 1;
-  document.getElementById("auth-password").autocomplete = signup ? "new-password" : "current-password";
-  document.getElementById("auth-submit").textContent = signup ? "Create Account" : "Sign In";
-  document.getElementById("auth-mode-login").className = signup
-    ? "rounded-lg px-3 py-2 text-sm font-bold text-slate-500"
-    : "rounded-lg bg-white px-3 py-2 text-sm font-bold text-violet-700 shadow-sm";
-  document.getElementById("auth-mode-signup").className = signup
-    ? "rounded-lg bg-white px-3 py-2 text-sm font-bold text-violet-700 shadow-sm"
-    : "rounded-lg px-3 py-2 text-sm font-bold text-slate-500";
-  document.getElementById("auth-feedback").textContent = "";
-}
-
-async function submitAuthForm(event) {
-  event.preventDefault();
-  const feedback = document.getElementById("auth-feedback");
-  const submitButton = document.getElementById("auth-submit");
-  submitButton.disabled = true;
-  feedback.textContent = "";
-  try {
-    const signup = authMode === "signup";
-    const body = {
-      email: document.getElementById("auth-email").value.trim(),
-      password: document.getElementById("auth-password").value,
-    };
-    if (signup) body.name = document.getElementById("auth-name").value.trim();
-    const { response, data } = await fetchApiJson(`/api/auth/${signup ? "signup" : "login"}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    if (!response.ok) throw new Error(data.detail || `Authentication failed (${response.status})`);
-    await setCurrentUser(data.user);
-    closeAuthModal();
-    showToast(signup ? "Your account is ready." : "Welcome back.");
-  } catch (error) {
-    feedback.textContent = error.message;
-  } finally {
-    submitButton.disabled = false;
-  }
-}
-
-async function signOut() {
-  try {
-    const { response, data } = await fetchApiJson("/api/auth/logout", { method: "POST" });
-    if (!response.ok) throw new Error(data.detail || `Could not sign out (${response.status})`);
-    await setCurrentUser(null);
-    closeDrawer();
-    showToast("You have signed out.");
-  } catch (error) {
-    showToast(error.message, true);
   }
 }
 
@@ -1464,59 +1326,83 @@ function saveLocalRecentSearch(query, category, results) {
     const saved = readLocalRecentSearches().filter(
       (item) => String(item.query || "").toLocaleLowerCase() !== query.toLocaleLowerCase()
     );
-    localStorage.setItem(recentStorageKey(), JSON.stringify([entry, ...saved].slice(0, 10)));
+    localStorage.setItem(RECENT_SEARCH_STORAGE_KEY, JSON.stringify([entry, ...saved].slice(0, 10)));
   } catch (error) {
     console.warn("Could not save browser recent-search history.", error);
   }
 }
 
-function recentStorageKey() {
-  return `pricewise.recentSearches:${currentUser ? currentUser.id : "anonymous"}`;
-}
-
-async function loadPriceTrends(query) {
+async function loadPriceForecast(query) {
   const status = document.getElementById("price-trends-status");
   const chartWrap = document.getElementById("price-chart-wrap");
+  const advisor = document.getElementById("price-advisor");
   populateTrendsProductOptions(query);
   const selector = document.getElementById("trends-product-select");
   if ([...selector.options].some((option) => option.value === query)) selector.value = query;
-  document.getElementById("price-trends-title").textContent = `30-day price history · ${query}`;
-  status.textContent = "Loading observed price history...";
+  document.getElementById("price-trends-title").textContent = `Future 30-Day Price Prediction · ${query}`;
+  status.textContent = "Preparing a 30-day price forecast...";
   chartWrap.classList.add("hidden");
+  advisor.classList.add("hidden");
   try {
-    let { response, data } = await fetchApiJson(
-      `/api/trends?q=${encodeURIComponent(query)}&days=30`
-    );
-    if (!response.ok) throw new Error(data.detail || `Could not load price history (${response.status})`);
-    let points = Array.isArray(data.results) ? data.results : [];
-    if (!points.length) {
-      status.textContent = "Fetching a live comparison to start this product's price history...";
+    let category = "all";
+    let currentPrice = null;
+    if (query.toLocaleLowerCase() === currentQuery.toLocaleLowerCase() && currentResults.length) {
+      category = selectedCategory;
+      currentPrice = Math.min(...currentResults.map((item) => Number(item.price)));
+    } else {
+      const savedSearch = [...recentSearches, ...readLocalRecentSearches()].find(
+        (item) => String(item.query || "").toLocaleLowerCase() === query.toLocaleLowerCase()
+      );
+      if (savedSearch) {
+        category = savedSearch.category || category;
+        const savedPrice = Number(savedSearch.lowest_price);
+        if (Number.isFinite(savedPrice) && savedPrice > 0) currentPrice = savedPrice;
+      }
+    }
+
+    if (!Number.isFinite(currentPrice) || currentPrice <= 0) {
+      status.textContent = "Checking today's lowest available price...";
       const live = await fetchApiJson(
-        `/api/search?q=${encodeURIComponent(query)}&category=all`,
+        `/api/search?q=${encodeURIComponent(query)}&category=${encodeURIComponent(category)}`,
         {},
         30000
       );
       if (!live.response.ok) {
-        throw new Error(live.data.detail || `Could not fetch live prices (${live.response.status})`);
+        throw new Error(live.data.detail || `Could not fetch current prices (${live.response.status})`);
       }
-      const refreshed = await fetchApiJson(
-        `/api/trends?q=${encodeURIComponent(query)}&days=30`
-      );
-      if (!refreshed.response.ok) {
-        throw new Error(refreshed.data.detail || `Could not reload price history (${refreshed.response.status})`);
-      }
-      points = Array.isArray(refreshed.data.results) ? refreshed.data.results : [];
-      if (!points.length) {
-        status.textContent = "No verified prices were returned, so there is no history to chart yet.";
-        return;
-      }
+      const prices = (Array.isArray(live.data.results) ? live.data.results : [])
+        .map((item) => Number(item.price))
+        .filter((price) => Number.isFinite(price) && price > 0);
+      if (!prices.length) throw new Error("No current prices are available for this product.");
+      currentPrice = Math.min(...prices);
+      category = live.data.category || category;
     }
-    status.textContent = `${points.length} daily observation${points.length === 1 ? "" : "s"} recorded in the last 30 days.`;
+
+    const params = new URLSearchParams({
+      q: query,
+      current_price: String(currentPrice),
+      category,
+    });
+    const { response, data } = await fetchApiJson(`/api/price-forecast?${params.toString()}`);
+    if (!response.ok) {
+      throw new Error(data.detail || `Could not load the price forecast (${response.status})`);
+    }
+    document.getElementById("price-advisor-badge").textContent = data.recommendation;
+    document.getElementById("price-advisor-reason").textContent = data.reason;
+    document.getElementById("predicted-lowest-price").textContent = formatRupees(data.predicted_lowest_price);
+    document.getElementById("predicted-lowest-date").textContent = data.predicted_lowest_date;
+    const badge = document.getElementById("price-advisor-badge");
+    badge.className = data.recommendation === "BUY NOW"
+      ? "rounded-full bg-emerald-100 px-3 py-1.5 text-xs font-extrabold text-emerald-800"
+      : "rounded-full bg-amber-100 px-3 py-1.5 text-xs font-extrabold text-amber-800";
+    status.textContent = `Forecast based on today's lowest price of ${formatRupees(currentPrice)}.`;
     chartWrap.classList.remove("hidden");
-    renderPriceChart(points);
+    advisor.classList.remove("hidden");
+    renderForecastChart(data);
   } catch (error) {
     status.textContent = error.message;
     chartWrap.classList.add("hidden");
+    advisor.classList.add("hidden");
   }
 }
 
@@ -1536,70 +1422,115 @@ function populateTrendsProductOptions(preferred) {
   if (products.includes(preferred)) selector.value = preferred;
 }
 
-function renderPriceChart(points) {
+function renderForecastChart(forecast) {
   if (typeof Chart === "undefined") {
     throw new Error("Chart.js could not be loaded. Check your connection and try again.");
   }
   const canvas = document.getElementById("price-history-chart");
-  const validPoints = points
-    .map((point) => ({ date: point.recorded_date, price: Number(point.price) }))
-    .filter((point) => point.date && Number.isFinite(point.price) && point.price > 0)
-    .sort((first, second) => first.date.localeCompare(second.date));
-  if (!validPoints.length) throw new Error("No valid daily prices are available to chart.");
-  if (priceHistoryChart) priceHistoryChart.destroy();
+  const labels = Array.isArray(forecast.dates) ? forecast.dates : [];
+  const predicted = Array.isArray(forecast.predicted_prices)
+    ? forecast.predicted_prices.map(Number)
+    : [];
+  const lower = Array.isArray(forecast.confidence_low)
+    ? forecast.confidence_low.map(Number)
+    : [];
+  const upper = Array.isArray(forecast.confidence_high)
+    ? forecast.confidence_high.map(Number)
+    : [];
+  const currentPrice = Number(forecast.current_price);
+  if (
+    labels.length !== 30 ||
+    predicted.length !== labels.length ||
+    lower.length !== labels.length ||
+    upper.length !== labels.length ||
+    !Number.isFinite(currentPrice) ||
+    [...predicted, ...lower, ...upper].some((price) => !Number.isFinite(price) || price <= 0)
+  ) {
+    throw new Error("The server returned an invalid 30-day price forecast.");
+  }
+  if (priceForecastChart) priceForecastChart.destroy();
   const currency = new Intl.NumberFormat("en-IN", {
     style: "currency",
     currency: "INR",
     maximumFractionDigits: 0,
   });
-  const dateFormatter = new Intl.DateTimeFormat("en-IN", {
-    day: "numeric",
-    month: "short",
-  });
-  const fullDateFormatter = new Intl.DateTimeFormat("en-IN", {
-    day: "numeric",
-    month: "long",
-    year: "numeric",
-    timeZone: "UTC",
-  });
-  priceHistoryChart = new Chart(canvas, {
+  priceForecastChart = new Chart(canvas, {
     type: "line",
     data: {
-      labels: validPoints.map((point) => point.date),
-      datasets: [{
-        label: "Lowest observed price",
-        data: validPoints.map((point) => point.price),
-        borderColor: "#6758e8",
-        borderWidth: 3,
-        pointRadius: validPoints.length > 1 ? 3 : 5,
-        pointHoverRadius: 6,
-        pointBackgroundColor: "#6758e8",
-        fill: true,
-        backgroundColor(context) {
-          const { ctx, chartArea } = context.chart;
-          if (!chartArea) return "rgba(103, 88, 232, 0.16)";
-          const gradient = ctx.createLinearGradient(0, chartArea.top, 0, chartArea.bottom);
-          gradient.addColorStop(0, "rgba(103, 88, 232, 0.28)");
-          gradient.addColorStop(1, "rgba(103, 88, 232, 0.02)");
-          return gradient;
+      labels,
+      datasets: [
+        {
+          label: "Expected low",
+          data: lower,
+          borderColor: "transparent",
+          pointRadius: 0,
+          fill: false,
         },
-        tension: 0.28,
-      }],
+        {
+          label: "Confidence range",
+          data: upper,
+          borderColor: "transparent",
+          pointRadius: 0,
+          fill: { target: "-1" },
+          backgroundColor: "rgba(103, 88, 232, 0.14)",
+        },
+        {
+          label: "Next 30 Days Projected Price",
+          data: predicted,
+          borderColor(context) {
+            const { ctx, chartArea } = context.chart;
+            if (!chartArea) return "#6758e8";
+            const gradient = ctx.createLinearGradient(chartArea.left, 0, chartArea.right, 0);
+            gradient.addColorStop(0, "#8b5cf6");
+            gradient.addColorStop(1, "#4f46e5");
+            return gradient;
+          },
+          borderWidth: 3,
+          borderDash: [8, 5],
+          pointRadius: 2,
+          pointHoverRadius: 6,
+          pointBackgroundColor: "#6758e8",
+          tension: 0.28,
+          fill: false,
+        },
+        {
+          label: "Today's Lowest Price",
+          data: labels.map(() => currentPrice),
+          borderColor: "#0f766e",
+          borderWidth: 2,
+          borderDash: [5, 5],
+          pointRadius: 0,
+          pointHoverRadius: 0,
+          fill: false,
+        },
+      ],
     },
     options: {
       responsive: true,
       maintainAspectRatio: false,
       interaction: { intersect: false, mode: "index" },
       plugins: {
-        legend: { display: false },
+        legend: {
+          position: "bottom",
+          labels: {
+            filter(item) {
+              return item.datasetIndex >= 2;
+            },
+          },
+        },
         tooltip: {
           callbacks: {
             title(items) {
-              const date = items[0]?.label;
-              return date ? fullDateFormatter.format(new Date(`${date}T00:00:00Z`)) : "";
+              return items[0]?.label || "";
             },
             label(context) {
-              return `Lowest price: ${currency.format(context.parsed.y)}`;
+              if (context.datasetIndex === 0) {
+                return `Confidence low: ${currency.format(context.parsed.y)}`;
+              }
+              if (context.datasetIndex === 1) {
+                return `Confidence high: ${currency.format(context.parsed.y)}`;
+              }
+              return `${context.dataset.label}: ${currency.format(context.parsed.y)}`;
             },
           },
         },
@@ -1607,13 +1538,7 @@ function renderPriceChart(points) {
       scales: {
         x: {
           grid: { display: false },
-          ticks: {
-            maxTicksLimit: 8,
-            callback(value) {
-              const date = this.getLabelForValue(value);
-              return dateFormatter.format(new Date(`${date}T00:00:00Z`));
-            },
-          },
+          ticks: { maxTicksLimit: 8 },
         },
         y: {
           beginAtZero: false,

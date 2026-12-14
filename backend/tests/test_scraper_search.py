@@ -1,6 +1,7 @@
 import asyncio
 import tempfile
 import unittest
+from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -8,6 +9,42 @@ from backend import database, main, scraper
 
 
 class ScraperSearchTests(unittest.IsolatedAsyncioTestCase):
+    def test_price_forecast_has_30_forward_days_and_matching_bounds(self):
+        today = date(2026, 12, 14)
+        forecast = scraper.project_price_forecast(12999, "mobiles", today=today)
+
+        self.assertEqual(len(forecast["dates"]), 30)
+        self.assertEqual(forecast["dates"][0], "Dec 15")
+        self.assertEqual(forecast["dates"][-1], "Jan 13")
+        self.assertEqual(
+            forecast["predicted_lowest_date"],
+            forecast["dates"][forecast["predicted_prices"].index(forecast["predicted_lowest_price"])],
+        )
+        self.assertTrue(
+            all(low <= price <= high for low, price, high in zip(
+                forecast["confidence_low"],
+                forecast["predicted_prices"],
+                forecast["confidence_high"],
+            ))
+        )
+        self.assertTrue(forecast["recommendation"].startswith(("BUY NOW", "WAIT (Save ₹")))
+        self.assertTrue(forecast["reason"].endswith("."))
+
+    def test_forecast_rejects_nonpositive_price(self):
+        with self.assertRaises(ValueError):
+            scraper.project_price_forecast(0, "mobiles", today=date(2026, 1, 1))
+
+    def test_forecast_recommendation_can_advise_buy_now_or_wait(self):
+        buy_now = scraper.project_price_forecast(
+            10000, "groceries", today=date(2026, 2, 1)
+        )
+        wait = scraper.project_price_forecast(
+            10000, "groceries", today=date(2026, 1, 1)
+        )
+
+        self.assertEqual(buy_now["recommendation"], "BUY NOW")
+        self.assertTrue(wait["recommendation"].startswith("WAIT (Save ₹"))
+
     async def test_serpapi_uses_indian_40_result_request(self):
         captured_params = {}
 
@@ -275,16 +312,30 @@ class DatabaseSearchTests(unittest.TestCase):
 
 class SearchRouteFallbackTests(unittest.IsolatedAsyncioTestCase):
     async def test_sparse_live_results_are_supplemented_by_catalog(self):
+        pipeline_steps = []
+
         async def resolve_query(query):
             return query
 
-        async def fetch_live_prices(query, category, limit, query_expansion):
+        async def fetch_live_prices(
+            query, category, limit, query_expansion, retailer_fallback
+        ):
+            pipeline_steps.append("serpapi")
             self.assertEqual(query, "ethnic wear")
             self.assertEqual(limit, 50)
             self.assertTrue(query_expansion)
+            self.assertFalse(retailer_fallback)
             return [
                 {"title": "Live kurta", "price": 80, "store": "Myntra", "link": "live"}
             ], "scraping"
+
+        def search_catalog(query, category, limit):
+            pipeline_steps.append("sqlite")
+            return catalog_results
+
+        async def search_multi_store(query, filter_relevance, limit):
+            pipeline_steps.append("multi-store")
+            return []
 
         catalog_results = [
             {"title": "Live kurta", "price": 80, "store": "Myntra", "link": "live"},
@@ -296,10 +347,9 @@ class SearchRouteFallbackTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(main, "resolve_product_query", resolve_query), \
                 patch.object(main, "fetch_live_prices_with_source", fetch_live_prices), \
                 patch.object(
-                    main,
-                    "search_discovered_products",
-                    return_value=catalog_results,
+            main, "search_discovered_products", side_effect=search_catalog
                 ), \
+        patch.object(main, "fetch_multi_store_prices", search_multi_store), \
                 patch.object(main, "upsert_discovered_products"), \
                 patch.object(main, "_record_search"), \
                 patch.object(main, "cache_search_results"):
@@ -308,6 +358,7 @@ class SearchRouteFallbackTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(response["source"], "catalog")
+        self.assertEqual(pipeline_steps, ["serpapi", "sqlite", "multi-store"])
         self.assertTrue(response["fallback"])
         self.assertEqual(response["total_results"], 3)
         self.assertEqual(response["store_count"], 3)
@@ -315,6 +366,79 @@ class SearchRouteFallbackTests(unittest.IsolatedAsyncioTestCase):
             [item["price"] for item in response["results"]],
             [55, 80, 100],
         )
+
+
+class SearchResultQualityTests(unittest.TestCase):
+    def test_sufficiency_requires_40_priced_results_across_multiple_stores(self):
+        one_store = [
+            {"price": index + 1, "store": "Store A"} for index in range(40)
+        ]
+        two_stores = [
+            {"price": index + 1, "store": "Store {}".format(index % 2)}
+            for index in range(40)
+        ]
+
+        self.assertFalse(main._has_sufficient_search_results(one_store))
+        self.assertFalse(main._has_sufficient_search_results(two_stores[:39]))
+        self.assertTrue(main._has_sufficient_search_results(two_stores))
+        self.assertFalse(
+            main._has_sufficient_search_results(
+                two_stores[:39] + [{"price": 0, "store": "Store 3"}]
+            )
+        )
+
+
+class PriceForecastRouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_forecast_route_returns_requested_price_and_projection(self):
+        response = await main.get_price_forecast(
+            "  Galaxy S24  ", 54999, "mobiles"
+        )
+
+        self.assertEqual(response["query"], "Galaxy S24")
+        self.assertEqual(response["category"], "mobiles")
+        self.assertEqual(response["current_price"], 54999)
+        self.assertEqual(len(response["dates"]), 30)
+        self.assertEqual(len(response["predicted_prices"]), 30)
+
+
+class ImageProxyTests(unittest.IsolatedAsyncioTestCase):
+    def test_malformed_image_urls_return_a_client_error(self):
+        with self.assertRaises(main.HTTPException) as error:
+            main._validate_image_proxy_url("http://[")
+
+        self.assertEqual(error.exception.status_code, 400)
+
+    def test_store_cdn_hosts_receive_store_referers(self):
+        examples = (
+            ("m.media-amazon.com", "https://www.amazon.in/"),
+            ("rukminim2.flixcart.com", "https://www.flipkart.com/"),
+            ("images.meesho.com", "https://www.meesho.com/"),
+            ("assets.myntassets.com", "https://www.myntra.com/"),
+            ("g.sdlcdn.com", "https://www.snapdeal.com/"),
+        )
+        for hostname, expected in examples:
+            with self.subTest(hostname=hostname):
+                self.assertEqual(main._image_proxy_referer(hostname), expected)
+                self.assertIn(
+                    hostname,
+                    main._validate_image_proxy_url(
+                        "https://{}/image.jpg".format(hostname)
+                    ),
+                )
+
+    async def test_root_serves_frontend_and_malformed_proxy_returns_400(self):
+        transport = main.httpx.ASGITransport(app=main.app)
+        async with main.httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            root = await client.get("/")
+            image = await client.get(
+                "/api/image-proxy", params={"url": "http://["}
+            )
+
+        self.assertEqual(root.status_code, 200)
+        self.assertIn("Pricewise", root.text)
+        self.assertEqual(image.status_code, 400)
 
 
 if __name__ == "__main__":
